@@ -1,31 +1,47 @@
 #include <Wire.h>
 
-// CONFIG
-const int16_t ACC_THRESH = 500;
-const int16_t GYRO_THRESH = 500;
-
+/**
+* Config
+*/
+// AXIS
 const long BAUD_RATE = 115200;
 const char* CONTROLLER_NAME = "magic-wand";
+
+// Thresholds
+const int16_t GYRO_THRESH = 15;
+const unsigned long SQUEEZE_LED_THRESH = 50000;
+
+// Intervals
 const unsigned long TICK_INTERVAL = 1000;
+const unsigned long GYRO_INTERVAL = 20;
+const unsigned long SQUEEZE_INTERVAL = 100;
 
+// Pins
+const int LED_PIN = 13;
+const int TOUCH_SENSOR_PIN = A0;
+const int BUTTON_PIN = 9;
+const uint8_t GYRO_ADDR = 0x68;  // 0x69 if AD0 is linked with VCC
+
+// Global state
 String incomingLine;
+int16_t ax, ay, az, gx, gy, gz;
+int16_t gx0, gy0, gz0;
 unsigned long lastTick = 0;
+unsigned long lastGyroUpdate = 0;
+unsigned long lastSqueezeUpdate = 0;
+bool prevBtnState = false;
+const int TARE_COUNT = 200;
+const unsigned long TENSION_RESISTOR = 10000;
 
 /**
- * Protocol
+ * Lifecycle
  */
-void sendReady() {
-  Serial.print("type:ready__controller:");
-  Serial.println(CONTROLLER_NAME);
+void setupSerial() {
+  Serial.begin(BAUD_RATE);
+  // Wait for the host to open the port.
+  while (!Serial && millis() < 2000) {}
 }
 
-void sendTick() {
-  Serial.println("type:alternative__event:tick");
-}
-
-/**
- * Serial input
- */
 void readSerial() {
   while (Serial.available()) {
     char c = Serial.read();
@@ -39,9 +55,6 @@ void readSerial() {
   }
 }
 
-/**
- * Tick
- */
 void updateTick() {
   if (millis() - lastTick < TICK_INTERVAL) return;
   lastTick = millis();
@@ -49,76 +62,151 @@ void updateTick() {
 }
 
 /**
- * Lifecycle
+ * Sending
  */
-void setupSerial() {
-  Serial.begin(BAUD_RATE);
-  // Wait for the host to open the port.
-  while (!Serial && millis() < 2000) {}
+void sendReady() {
+  Serial.print("type:ready__controller:");
+  Serial.println(CONTROLLER_NAME);
 }
 
-const uint8_t GYRO_PORT = 0x68;  // 0x69 si AD0 est relié à VCC
-const int LED_PIN = 13;
-const int TOUCH_SENSOR_PIN = A0;
-const int BUTTON_PIN = 9;
+void sendTick() {
+  Serial.println("type:alternative__event:tick");
+}
 
-int16_t ax, ay, az, gx, gy, gz;
-int16_t ax0, ay0, az0, gx0, gy0, gz0;
+void sendVec3(const char* key, int16_t x, int16_t y, int16_t z) {
+  Serial.print("type:alternative__key:");
+  Serial.print(key);
+  Serial.print("__x:");
+  Serial.print(x);
+  Serial.print("__y:");
+  Serial.print(y);
+  Serial.print("__z:");
+  Serial.println(z);
+}
+
+void sendButton(bool btnState) {
+  Serial.print("type:alternative__key:button__press:");
+  Serial.println(btnState);
+}
+
+void sendSqueeze(float resistance) {
+  Serial.print("type:alternative__key:squeeze__resistance:");
+  Serial.println(resistance);
+}
+
+/**
+ * Sensor functions
+ */
+void updateSensors() {
+  updateButton();
+
+  if (millis() - lastSqueezeUpdate >= SQUEEZE_INTERVAL) {
+    updateTension();
+    lastSqueezeUpdate = millis();
+  }
+
+  if (millis() - lastGyroUpdate >= GYRO_INTERVAL) {
+    updateGyro();
+    lastGyroUpdate = millis();
+  }
+}
+
+void updateTension() {
+  int touchValue = analogRead(TOUCH_SENSOR_PIN);
+  float tension = (touchValue * 5.0) / 1023;
+  float tensionIntensity = (5.0 - tension) / TENSION_RESISTOR;
+  float resistance = tension / tensionIntensity;
+
+  sendSqueeze(resistance);
+
+  if (resistance < SQUEEZE_LED_THRESH) {
+    digitalWrite(LED_PIN, HIGH);
+  } else {
+    digitalWrite(LED_PIN, LOW);
+  }
+}
+
+void updateButton() {
+  bool btnState = digitalRead(BUTTON_PIN);
+  if (btnState != prevBtnState) {
+    sendButton(btnState);
+    prevBtnState = btnState;
+  }
+}
+
+void wakeGyro() {
+  Wire.begin();
+  // Exiting sleep mode (PWR_MGMT_1 registry)
+  Wire.beginTransmission(GYRO_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission();
+  Wire.beginTransmission(GYRO_ADDR);
+  Wire.write(0x1A);
+  Wire.write(0x03);
+  Wire.endTransmission();  // filter approx. 44 Hz
+  Wire.beginTransmission(GYRO_ADDR);
+  Wire.write(0x1B);
+  Wire.write(0x10);
+  Wire.endTransmission();  // gyro approx. 1000 °/s
+}
 
 void readGyro() {
-  // Lecture à partir de ACCEL_XOUT_H (0x3B)
-  Wire.beginTransmission(GYRO_PORT);
+  // Reading from ACCEL_XOUT_H (0x3B)
+  Wire.beginTransmission(GYRO_ADDR);
   Wire.write(0x3B);
   Wire.endTransmission(false);
-  Wire.requestFrom(GYRO_PORT, (uint8_t)14);
+  Wire.requestFrom(GYRO_ADDR, (uint8_t)14);
 
   ax = Wire.read() << 8 | Wire.read();
   ay = Wire.read() << 8 | Wire.read();
   az = Wire.read() << 8 | Wire.read();
   Wire.read();
-  Wire.read();  // température, ignorée
+  Wire.read();  // temperature, ignored
   gx = Wire.read() << 8 | Wire.read();
   gy = Wire.read() << 8 | Wire.read();
   gz = Wire.read() << 8 | Wire.read();
 }
 
 void tareGyro() {
-  long sax = 0, say = 0, saz = 0, sgx = 0, sgy = 0, sgz = 0;
-  const int N = 200;
-  for (int i = 0; i < 200; i++) {
+  long sgx = 0, sgy = 0, sgz = 0;
+  for (int i = 0; i < TARE_COUNT; i++) {
     readGyro();
-    sax += ax;
-    say += ay;
-    saz += az;
     sgx += gx;
     sgy += gy;
     sgz += gz;
     delay(5);
   }
-  ax0 = sax / N;
-  ay0 = say / N;
-  az0 = saz / N;
-  gx0 = sgx / N;
-  gy0 = sgy / N;
-  gz0 = sgz / N;
+  gx0 = sgx / TARE_COUNT;
+  gy0 = sgy / TARE_COUNT;
+  gz0 = sgz / TARE_COUNT;
 }
 
-int16_t deadzone(int16_t v, int16_t thresh) {
-  return abs(v) < thresh ? 0 : v;
+void updateGyro() {
+  readGyro();
+
+  gx = calibrate(gx, gx0, GYRO_THRESH);
+  gy = calibrate(gy, gy0, GYRO_THRESH);
+  gz = calibrate(gz, gz0, GYRO_THRESH);
+
+  sendVec3("gyro", gx, gy, gz);
+  sendVec3("accel", ax, ay, az);
 }
 
+int16_t calibrate(int16_t raw, int16_t offset, int16_t thresh) {
+  long value = constrain((long)raw - offset, -32768, 32767);
+  return abs(value) < thresh ? 0 : value;
+}
+
+/**
+* Main
+*/
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   pinMode(TOUCH_SENSOR_PIN, INPUT);
-  Wire.begin();
-
   pinMode(BUTTON_PIN, INPUT);
 
-  // Sortie du mode veille (registre PWR_MGMT_1)
-  Wire.beginTransmission(GYRO_PORT);
-  Wire.write(0x6B);
-  Wire.write(0);
-  Wire.endTransmission();
+  wakeGyro();
 
   setupSerial();
   sendReady();
@@ -127,69 +215,8 @@ void setup() {
   tareGyro();
 }
 
-void sendGyro() {
-  Serial.print("type:alternative__key:gyro__x:");
-  Serial.print(gx);
-  Serial.print("__y:");
-  Serial.print(gy);
-  Serial.print("__z:");
-  Serial.println(gz);
-  Serial.print("\r\n");
-}
-
-void sendAccel() {
-  Serial.print("type:alternative__key:accel__x:");
-  Serial.print(ax);
-  Serial.print("__y:");
-  Serial.print(ay);
-  Serial.print("__z:");
-  Serial.print(az);
-  Serial.print("\r\n");
-}
-
-int touchValue = 0;
-float tension = 0;
-float tensionIntensity = 0;
-float resistance = 0;
-
-bool prevBtnState = false;
-
 void loop() {
   readSerial();
   updateTick();
-
-  touchValue = analogRead(TOUCH_SENSOR_PIN);
-  tension = (touchValue * 5.0) / 1023;
-  tensionIntensity = (5.0 - tension) / 10000;
-  resistance = tension / tensionIntensity;
-  Serial.print("type:alternative__key:squeeze__press:");
-  Serial.print(resistance);
-  Serial.println("\r\n");
-  if (resistance < 20000) {
-    digitalWrite(LED_PIN, HIGH);
-  } else {
-    digitalWrite(LED_PIN, LOW);
-  }
-
-  bool btnState = digitalRead(BUTTON_PIN);
-  if (btnState != prevBtnState) {
-    Serial.print("type:alternative__key:button__press:");
-    Serial.print(btnState);
-    Serial.print("\r\n");
-
-    prevBtnState = btnState;
-  }
-
-  readGyro();
-  ax = deadzone(ax - ax0, ACC_THRESH);
-  ay = deadzone(ay - ay0, ACC_THRESH);
-  az = deadzone(az - az0, ACC_THRESH);
-  gx = deadzone(gx - gx0, GYRO_THRESH);
-  gy = deadzone(gy - gy0, GYRO_THRESH);
-  gz = deadzone(gz - gz0, GYRO_THRESH);
-
-  sendGyro();
-  sendAccel();
-
-  delay(100);
+  updateSensors();
 }
