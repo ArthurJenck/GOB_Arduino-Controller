@@ -29,7 +29,6 @@ int16_t gx0, gy0, gz0;
 unsigned long lastTick = 0;
 unsigned long lastGyroUpdate = 0;
 unsigned long lastSqueezeUpdate = 0;
-bool prevBtnState = false;
 const int TARE_COUNT = 200;
 const unsigned long TENSION_RESISTOR = 10000;
 
@@ -128,10 +127,7 @@ void updateTension() {
 
 void updateButton() {
   bool btnState = digitalRead(BUTTON_PIN);
-  if (btnState != prevBtnState) {
-    sendButton(btnState);
-    prevBtnState = btnState;
-  }
+  sendButton(btnState);
 }
 
 void wakeGyro() {
