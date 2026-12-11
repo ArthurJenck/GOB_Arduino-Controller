@@ -90,7 +90,7 @@ void sendButton(bool btnState) {
 
 void sendSqueeze(float resistance) {
   Serial.print("type:alternative__key:squeeze__resistance:");
-  Serial.println(resistance);
+  Serial.println(min(resistance, 500000));
 }
 
 /**
